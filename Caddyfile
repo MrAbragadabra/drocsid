@@ -1,0 +1,4 @@
+{$DROCSID_DOMAIN} {
+    encode zstd gzip
+    reverse_proxy drocsid:3000
+}

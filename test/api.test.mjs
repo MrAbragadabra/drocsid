@@ -5,10 +5,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+import { scryptSync } from 'node:crypto';
 
 test('registration, access control, messages, reactions, DMs and voice', {timeout:30000}, async t=>{
  const dir=await mkdtemp(join(tmpdir(),'drocsid-test-'));
- const child=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:'0',HOST:'127.0.0.1',DB_PATH:join(dir,'test.sqlite'),SECURE_COOKIE:'0',PUBLIC_ORIGIN:'',REGISTRATION:'open'},stdio:['ignore','pipe','pipe']});
+ const seed=new DatabaseSync(join(dir,'test.sqlite'));seed.exec("CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL, display_name TEXT NOT NULL, password TEXT NOT NULL, color TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '');");const salt='0123456789abcdef0123456789abcdef';seed.prepare('INSERT INTO users(username,display_name,password,color) VALUES(?,?,?,?)').run('rootadmin','Admin',salt+':'+scryptSync('admin-password',salt,64).toString('hex'),'#7769e9');seed.close();
+ const child=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:'0',HOST:'127.0.0.1',DB_PATH:join(dir,'test.sqlite'),SECURE_COOKIE:'0',PUBLIC_ORIGIN:'',REGISTRATION:'open',ADMIN_USERS:'rootadmin,reserved_admin',TURN_SECRET:'',TURN_URLS:''},stdio:['ignore','pipe','pipe']});
  let output='';
  child.stderr.on('data',x=>output+=x);
  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null){const done=once(child,'exit');child.kill();await done;}await rm(dir,{recursive:true,force:true});});
@@ -26,6 +29,7 @@ test('registration, access control, messages, reactions, DMs and voice', {timeou
  assert.equal((await req('/api/state')).status,401);
  const bad=await req('/api/register',{method:'POST',headers:{Origin:'https://evil.example'},body:{username:'bad',password:'password123'}});
  assert.equal(bad.status,403);
+ const admin=await post('/login',{username:'rootadmin',password:'admin-password'});assert.equal(admin.status,200);assert.equal((await post('/register',{username:'reserved_admin',password:'password123'})).status,403);
  const alice=await post('/register',{username:'alice',password:'password123',display_name:'Алиса'});
  const bob=await post('/register',{username:'bob',password:'password123',display_name:'Боб'});
  const mallory=await post('/register',{username:'mallory',password:'password123'});
@@ -39,6 +43,7 @@ test('registration, access control, messages, reactions, DMs and voice', {timeou
  const text=s.channels.find(x=>x.kind==='text'),voice=s.channels.find(x=>x.kind==='voice');
  assert.equal((await req('/api/channels/'+text.id+'/messages',{cookie:bob.cookie})).status,404);
  assert.equal((await post('/join',{code:s.invite},bob.cookie)).status,200);
+ assert.equal((await req('/api/admin/overview',{cookie:bob.cookie})).status,403);
  const bs=(await req('/api/state',{cookie:bob.cookie})).data;assert.equal(bs.servers[0].invite,null);
  assert.equal((await post('/servers/'+s.id+'/channels',{name:'private',kind:'text'},bob.cookie)).status,403);
  const made=await post('/servers/'+s.id+'/channels',{name:'extra',kind:'text'},alice.cookie);assert.equal(made.status,201);
@@ -52,6 +57,10 @@ test('registration, access control, messages, reactions, DMs and voice', {timeou
  while(!eventText.includes('event: message')){const chunk=await reader.read();assert.equal(chunk.done,false);eventText+=decoder.decode(chunk.value);}
  await reader.cancel();
  const mid=message.data.id;
+ const second=await post('/channels/'+text.id+'/messages',{body:'reply',reply_to:mid,attachment:{name:'example.txt',data:'aGVsbG8='}},bob.cookie);assert.equal(second.status,201);
+ assert.equal((await req('/api/messages/'+second.data.id+'/attachment',{cookie:mallory.cookie})).status,404);
+ const download=await fetch(base+'/api/messages/'+second.data.id+'/attachment',{headers:{Cookie:bob.cookie}});assert.equal(await download.text(),'hello');
+ assert.equal((await req('/api/messages/'+second.data.id,{method:'DELETE',cookie:bob.cookie})).status,200);
  const history=await req('/api/channels/'+text.id+'/messages?q='+encodeURIComponent('привет'),{cookie:bob.cookie});
  assert.equal(history.data.length,1);assert.equal(history.data[0].body,'ПРИВЕТ <script>alert(1)</script>');
  assert.equal((await req('/api/messages/'+mid,{method:'PATCH',cookie:bob.cookie,body:{body:'hack'}})).status,403);
@@ -69,9 +78,23 @@ test('registration, access control, messages, reactions, DMs and voice', {timeou
  assert.equal((await post('/voice/join',{channel_id:voice.id},alice.cookie)).status,200);
  const v=await post('/voice/join',{channel_id:voice.id},bob.cookie);assert.equal(v.data.peers[0].user_id,alice.data.me.id);
  assert.equal((await post('/voice/signal',{to:mallory.data.me.id,type:'offer',signal:{sdp:'test'}},alice.cookie)).status,403);
- assert.equal((await post('/voice/heartbeat',{channel_id:voice.id,muted:true},bob.cookie)).status,200);
+ assert.equal((await post('/voice/heartbeat',{channel_id:voice.id,muted:true,sharing:true},bob.cookie)).status,200);
+ const bob2=await post('/login',{username:'bob',password:'password123'});assert.equal((await post('/voice/heartbeat',{channel_id:voice.id,muted:false},bob2.cookie)).status,409);
  assert.equal((await post('/voice/leave',{},bob.cookie)).status,200);
  assert.equal((await req('/api/messages/'+mid,{method:'DELETE',cookie:alice.cookie})).status,200);
+ assert.equal((await post('/servers/'+s.id+'/bans/'+bob.data.me.id,{},alice.cookie)).status,200);
+ assert.equal((await post('/join',{code:s.invite},bob.cookie)).status,403);
+ assert.equal((await post('/channels/'+text.id+'/messages',{body:'forbidden'},bob.cookie)).status,404);
  assert.equal((await post('/logout',{},alice.cookie)).status,200);
  assert.equal((await req('/api/state',{cookie:alice.cookie})).status,401);
+ const overview=await req('/api/admin/overview',{cookie:admin.cookie});assert.equal(overview.status,200);assert.ok(overview.data.users.some(u=>u.username==='rootadmin'&&u.protected));
+ assert.equal((await req('/api/admin/users/'+mallory.data.me.id,{method:'PATCH',cookie:admin.cookie,body:{suspended:true}})).status,200);
+ assert.equal((await req('/api/state',{cookie:mallory.cookie})).status,401);
+ assert.equal((await post('/login',{username:'mallory',password:'password123'})).status,403);
+ assert.equal((await req('/api/admin/users/'+mallory.data.me.id,{method:'PATCH',cookie:admin.cookie,body:{suspended:false}})).status,200);
+ assert.equal((await post('/login',{username:'mallory',password:'password123'})).status,200);
+ assert.equal((await req('/api/admin/users/'+bob.data.me.id+'/sessions',{method:'DELETE',cookie:admin.cookie})).status,200);
+ assert.equal((await req('/api/state',{cookie:bob.cookie})).status,401);
+ assert.equal((await req('/api/admin/servers/'+s.id,{method:'DELETE',cookie:admin.cookie,body:{confirm:'wrong'}})).status,400);
+ assert.equal((await req('/api/admin/servers/'+s.id,{method:'DELETE',cookie:admin.cookie,body:{confirm:s.name}})).status,200);
 });

@@ -1,0 +1,24 @@
+services:
+  drocsid:
+    environment:
+      PUBLIC_ORIGIN: https://${DROCSID_DOMAIN:?Set DROCSID_DOMAIN}
+      SECURE_COOKIE: "1"
+      REGISTRATION: ${REGISTRATION:-closed}
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DROCSID_DOMAIN: ${DROCSID_DOMAIN:?Set DROCSID_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - drocsid
+volumes:
+  caddy-data:
+  caddy-config:

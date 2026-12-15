@@ -11,6 +11,9 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
       REGISTRATION: ${REGISTRATION:-open}
       ICE_SERVERS: ${ICE_SERVERS:-}
+      ADMIN_USERS: ${ADMIN_USERS:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_URLS: ${TURN_URLS:-}
     volumes:
       - drocsid-data:/app/data
 volumes:
