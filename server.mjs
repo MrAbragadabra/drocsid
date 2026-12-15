@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { isIP } from 'node:net';
 process.umask(0o077);
 
 const root=dirname(fileURLToPath(import.meta.url));
@@ -48,6 +49,7 @@ const host=process.env.HOST||'127.0.0.1';
 const ttl=30*24*3600*1000;
 const streams=new Map(), presence=new Map(), voice=new Map(), limits=new Map();
 const now=()=>Date.now();
+function clientIP(req){const ip=req.headers['x-drocsid-client-ip'];return process.env.TRUST_PROXY==='1'&&typeof ip==='string'&&isIP(ip)?ip:req.socket.remoteAddress;}
 function rate(key,max,windowMs){
  const t=now();let x=limits.get(key);
  if(!x||x.until<t){if(!x&&limits.size>=10000){for(const [k,v] of limits)if(v.until<t)limits.delete(k);if(limits.size>=10000)fail(503,'Сервер занят');}x={n:0,until:t+windowMs};limits.set(key,x);}
@@ -121,7 +123,7 @@ const app=http.createServer({requestTimeout:30000,headersTimeout:10000,maxHeader
   if(req.headers.origin){let origin;try{origin=new URL(req.headers.origin);}catch{fail(403,'Недопустимый источник');}if(publicOrigin?req.headers.origin!==publicOrigin:origin.host!==req.headers.host)fail(403,'Недопустимый источник');}
  }
  if(method==='POST'&&(p==='/api/register'||p==='/api/login')){
-  rate('auth:'+req.socket.remoteAddress,30,60000);
+  rate('auth:'+clientIP(req),30,60000);
   const b=await body(req),username=text(b.username,3,24,'Логин').toLowerCase(),pass=password(b.password);
   rate('auth-user:'+username,8,60000);
   if(!/^[a-z0-9_]+$/.test(username))fail(400,'Логин: латиница, цифры и подчёркивание');

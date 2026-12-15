@@ -25,3 +25,5 @@ docker compose -f compose.yaml -f compose.prod.yaml -f compose.turn.yaml up -d -
 - Резервное копирование: остановить приложение, скопировать весь том SQLite либо использовать штатный SQLite backup API. Перед обновлением сделай копию; не выполняй docker compose down -v.
 
 Системный звук зависит от поддержки getDisplayMedia и выбора источника в браузере. В браузерах без захвата аудио видео останется доступно. Источники: https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia ; https://github.com/coturn/coturn/blob/master/README.turnserver .
+
+В production-профиле TRUST_PROXY=1: Caddy принудительно перезаписывает X-Drocsid-Client-IP. Не включай этот режим при прямом публичном доступе к backend или без доверенного прокси, который перезаписывает заголовок. Если перед Caddy есть CDN, отдельно настрой доверенные прокси; иначе адресом клиента будет адрес CDN.

@@ -1,4 +1,6 @@
 {$DROCSID_DOMAIN} {
     encode zstd gzip
-    reverse_proxy drocsid:3000
+    reverse_proxy drocsid:3000 {
+        header_up X-Drocsid-Client-IP {remote_host}
+    }
 }

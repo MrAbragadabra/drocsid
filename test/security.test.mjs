@@ -1,0 +1,42 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import http from 'node:http';
+
+test('permission revocation during request, password rotation and temporary TURN credentials', {timeout:30000}, async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'drocsid-security-'));
+ const secret='test-only-0123456789abcdef0123456789abcdef';
+ const child=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:'0',HOST:'127.0.0.1',DB_PATH:join(dir,'test.sqlite'),ADMIN_USERS:'',REGISTRATION:'open',PUBLIC_ORIGIN:'',SECURE_COOKIE:'0',TURN_SECRET:secret,TURN_URLS:'turn:relay.example.test:3478?transport=udp'},stdio:['ignore','pipe','pipe']});
+ let logs='';child.stderr.on('data',x=>logs+=x);
+ t.after(async()=>{if(child.exitCode===null&&child.signalCode===null){const done=once(child,'exit');child.kill();await done;}await rm(dir,{recursive:true,force:true});});
+ const base=await new Promise((resolve,reject)=>{let buf='';const timer=setTimeout(()=>reject(Error('Startup timeout: '+logs)),7000);child.stdout.on('data',x=>{buf+=x;const m=buf.match(/Drocsid: (http:\/\/127\.0\.0\.1:\d+)/);if(m){clearTimeout(timer);resolve(m[1]);}});child.once('exit',()=>{clearTimeout(timer);reject(Error(logs));});});
+ async function request(path,method='GET',cookie,body){const res=await fetch(base+'/api'+path,{method,headers:{...(cookie?{Cookie:cookie}:{}),...(method==='GET'?{}:{'X-Drocsid':'1','Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});return {status:res.status,data:await res.json(),cookie:res.headers.get('set-cookie')?.split(';')[0]};}
+ const owner=await request('/register','POST',null,{username:'owner',password:'password123'});
+ const member=await request('/register','POST',null,{username:'member',password:'password123'});
+ const server=await request('/servers','POST',owner.cookie,{name:'Race test'});
+ const state=await request('/state','GET',owner.cookie);
+ const s=state.data.servers.find(x=>x.id===server.data.id),channel=s.channels.find(x=>x.kind==='text');
+ const turn=state.data.iceServers.find(x=>x.username);
+ assert.equal(turn.credential,createHmac('sha1',secret).update(turn.username).digest('base64'));
+ assert.ok(!JSON.stringify(state.data).includes(secret));
+ assert.ok(Number(turn.username.split(':')[0])>Date.now()/1000);
+ assert.equal((await request('/join','POST',member.cookie,{code:s.invite})).status,200);
+ const payload=JSON.stringify({body:'should not be stored'});
+ let finish;
+ const response=new Promise((resolve,reject)=>{const req=http.request(base+'/api/channels/'+channel.id+'/messages',{method:'POST',headers:{Cookie:member.cookie,'X-Drocsid':'1','Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});req.on('error',reject);req.write(payload.slice(0,5));finish=()=>req.end(payload.slice(5));});
+ await new Promise(resolve=>setTimeout(resolve,100));
+ assert.equal((await request('/servers/'+s.id+'/bans/'+member.data.me.id,'POST',owner.cookie,{})).status,200);
+ finish();assert.equal(await response,404);
+ assert.deepEqual((await request('/channels/'+channel.id+'/messages','GET',owner.cookie)).data,[]);
+ const session2=await request('/login','POST',null,{username:'owner',password:'password123'});
+ assert.equal((await request('/password','POST',owner.cookie,{old:'password123',next:'new-password123'})).status,200);
+ assert.equal((await request('/state','GET',session2.cookie)).status,401);
+ assert.equal((await request('/state','GET',owner.cookie)).status,200);
+ assert.equal((await request('/login','POST',null,{username:'owner',password:'password123'})).status,401);
+ assert.equal((await request('/login','POST',null,{username:'owner',password:'new-password123'})).status,200);
+});

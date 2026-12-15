@@ -3,6 +3,7 @@ services:
     environment:
       PUBLIC_ORIGIN: https://${DROCSID_DOMAIN:?Set DROCSID_DOMAIN}
       SECURE_COOKIE: "1"
+      TRUST_PROXY: "1"
       REGISTRATION: ${REGISTRATION:-closed}
   caddy:
     image: caddy:2-alpine
