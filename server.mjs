@@ -24,6 +24,8 @@ db.exec(
 );
 db.exec("CREATE TABLE IF NOT EXISTS pins(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS bookmarks(user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(user_id,message_id));");
 db.exec("CREATE TABLE IF NOT EXISTS friends(sender INTEGER REFERENCES users(id) ON DELETE CASCADE, recipient INTEGER REFERENCES users(id) ON DELETE CASCADE, accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sender,recipient)); CREATE TABLE IF NOT EXISTS moderators(server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,PRIMARY KEY(server_id,user_id)); CREATE TABLE IF NOT EXISTS replies(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,target_id INTEGER REFERENCES messages(id) ON DELETE SET NULL); CREATE TABLE IF NOT EXISTS attachments(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT NOT NULL, data BLOB NOT NULL);");
+db.exec("CREATE TABLE IF NOT EXISTS suspended(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, action TEXT NOT NULL, target INTEGER NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS bans(server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,PRIMARY KEY(server_id,user_id));");
+const platformAdmin=u=>Boolean(u&&String(process.env.ADMIN_USERS||'').split(',').map(x=>x.trim().toLowerCase()).includes(u.username));
 const cache=new Map();
 function stmt(sql){if(!cache.has(sql)){if(cache.size>=128)cache.delete(cache.keys().next().value);cache.set(sql,db.prepare(sql));}return cache.get(sql);}
 const get=(sql,...args)=>stmt(sql).get(...args);
@@ -49,7 +51,7 @@ function rate(key,max,windowMs){
 function hashPassword(password){const salt=randomBytes(16).toString('hex');return salt+':'+scryptSync(password,salt,64).toString('hex');}
 function verifyPassword(password,encoded){const [salt,hash]=encoded.split(':');return timingSafeEqual(Buffer.from(hash,'hex'),scryptSync(password,salt,64));}
 function cookie(req){const match=(req.headers.cookie||'').match(/(?:^|;\s*)drocsid=([a-f0-9]{64})(?:;|$)/);return match?digest(match[1]):null;}
-function auth(req){const key=cookie(req);const u=key&&get('SELECT users.* FROM users JOIN sessions ON sessions.user_id=users.id WHERE sessions.token=? AND sessions.expires>?',key,now());if(!u)fail(401,'Войди в аккаунт');return u;}
+function auth(req){const key=cookie(req);const u=key&&get('SELECT users.* FROM users JOIN sessions ON sessions.user_id=users.id WHERE sessions.token=? AND sessions.expires>?',key,now());if(!u||get('SELECT 1 FROM suspended WHERE user_id=?',u.id))fail(401,'Войди в аккаунт');return u;}
 function setSession(res,uid){const value=token();run('INSERT INTO sessions VALUES(?,?,?)',digest(value),uid,now()+ttl);res.setHeader('Set-Cookie','drocsid='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+Math.floor(ttl/1000)+(secure?'; Secure':''));}
 function text(value,min,max,label){if(typeof value!=='string')fail(400,label+': неверный формат');const v=value.trim();if(v.length<min||v.length>max)fail(400,label+': от '+min+' до '+max+' символов');return v;}
 function password(value){if(typeof value!=='string'||value.length<8||value.length>128)fail(400,'Пароль: от 8 до 128 символов');return value;}
@@ -74,7 +76,7 @@ function state(u){
  return {...s,moderators:all('SELECT user_id FROM moderators WHERE server_id=?',s.id).map(x=>x.user_id),invite:s.owner_id===u.id?s.invite:null,channels,members};
  });
  const dms=all('SELECT c.id,u.id AS peer_id,u.username,u.display_name,u.color,u.bio FROM channels c JOIN dm_members mine ON mine.channel_id=c.id AND mine.user_id=? JOIN dm_members other ON other.channel_id=c.id AND other.user_id<>? JOIN users u ON u.id=other.user_id ORDER BY c.id DESC',u.id,u.id).map(x=>({...x,online:online(x.peer_id)}));
- return {me:publicProfile(u),servers,dms,voice:voice.get(u.id)?.cid||null,iceServers:iceServers()};
+ return {me:{...publicProfile(u),platformAdmin:platformAdmin(u)},servers,dms,voice:voice.get(u.id)?.cid||null,iceServers:iceServers()};
 }
 function iceServers(){try{const cfg=JSON.parse(process.env.ICE_SERVERS||'null');if(Array.isArray(cfg))return cfg;}catch{}return [{urls:'stun:stun.l.google.com:19302'}];}
 function rowsFor(c,uid,before,query){
@@ -115,13 +117,14 @@ const app=http.createServer(async(req,res)=>{
   if(!/^[a-z0-9_]+$/.test(username))fail(400,'Логин: латиница, цифры и подчёркивание');
   let u=get('SELECT * FROM users WHERE username=?',username);
   if(p.endsWith('/register')){
+   if(platformAdmin({username}))fail(403,'Административный логин зарезервирован');
    if(process.env.REGISTRATION==='closed')fail(403,'Регистрация закрыта');
    if(u)fail(409,'Логин уже занят');
    const name=text(b.display_name||username,1,32,'Имя');
    const r=run('INSERT INTO users(username,display_name,password,color) VALUES(?,?,?,?)',username,name,hashPassword(pass),color());
    u=get('SELECT * FROM users WHERE id=?',Number(r.lastInsertRowid));
   }else if(!verifyPassword(pass,u?.password||dummyHash)||!u)fail(401,'Неверный логин или пароль');
-  setSession(res,u.id);return json(res,{me:publicProfile(u)});
+  if(get('SELECT 1 FROM suspended WHERE user_id=?',u.id))fail(403,'Аккаунт заблокирован');setSession(res,u.id);return json(res,{me:publicProfile(u)});
  }
  const u=auth(req);const uid=u.id;
  if(p==='/api/events'&&method==='GET'){
@@ -156,9 +159,30 @@ const app=http.createServer(async(req,res)=>{
  if(method==='POST'&&p==='/api/join'){
   const b=await body(req),code=text(b.code,1,200,'Код').split(/[/?#]/).filter(Boolean).at(-1);
   const s=get('SELECT id FROM servers WHERE invite=?',code);if(!s)fail(404,'Приглашение не найдено');
-  run('INSERT OR IGNORE INTO members VALUES(?,?)',s.id,uid);emit(serverUsers(s.id),'state');return json(res,{id:s.id});
+  if(get('SELECT 1 FROM bans WHERE server_id=? AND user_id=?',s.id,uid))fail(403,'Доступ к серверу закрыт');run('INSERT OR IGNORE INTO members VALUES(?,?)',s.id,uid);emit(serverUsers(s.id),'state');return json(res,{id:s.id});
  }
  let m;
+ if(p.startsWith('/api/admin/')){
+ if(!platformAdmin(u))fail(403,'Нет прав администратора платформы');
+ if(method==='GET'&&p==='/api/admin/overview'){
+ const q=(url.searchParams.get('q')||'').slice(0,100);
+ return json(res,{counts:Object.fromEntries(['users','servers','channels','messages','attachments','sessions'].map(t=>[t,get('SELECT count(*) AS n FROM '+t).n])),online:[...presence.keys()].filter(online).length,voice:voice.size,users:all('SELECT u.id,u.username,u.display_name,EXISTS(SELECT 1 FROM suspended s WHERE s.user_id=u.id) AS suspended FROM users u WHERE instr(fold(u.username),fold(?))>0 OR instr(fold(u.display_name),fold(?))>0 ORDER BY u.id DESC LIMIT 100',q,q),servers:all('SELECT s.id,s.name,s.owner_id,(SELECT count(*) FROM members m WHERE m.server_id=s.id) AS members FROM servers s ORDER BY s.id DESC LIMIT 100'),audit:all('SELECT * FROM audit ORDER BY id DESC LIMIT 100')});
+ }
+ if((m=p.match(/^\/api\/admin\/users\/(\d+)$/))&&method==='PATCH'){
+ const target=id(m[1]),other=get('SELECT * FROM users WHERE id=?',target),b=await body(req);
+ if(!other||platformAdmin(other)||target===uid||typeof b.suspended!=='boolean')fail(400,'Недопустимое действие');
+ tx(()=>{if(b.suspended){run('INSERT OR IGNORE INTO suspended VALUES(?)',target);run('DELETE FROM sessions WHERE user_id=?',target);}else run('DELETE FROM suspended WHERE user_id=?',target);run('INSERT INTO audit(actor,action,target,created_at) VALUES(?,?,?,?)',uid,b.suspended?'suspend':'restore',target,now());});
+ if(b.suspended){leaveVoice(target);for(const stream of streams.get(target)||[])stream.res.end();presence.delete(target);}return json(res,{ok:true});
+ }
+ fail(404,'Не найдено');
+ }
+ if((m=p.match(/^\/api\/servers\/(\d+)\/bans(?:\/(\d+))?$/))){
+ const s=serverAccess(uid,id(m[1]),true);
+ if(method==='GET'&&!m[2])return json(res,all('SELECT u.id,u.username,u.display_name FROM bans b JOIN users u ON u.id=b.user_id WHERE b.server_id=?',s.id));
+ if(!m[2])fail(400,'Нужен участник');const target=id(m[2]);if(target===uid)fail(400,'Нельзя заблокировать владельца');
+ if(method==='POST'){if(!get('SELECT 1 FROM members WHERE server_id=? AND user_id=?',s.id,target))fail(404,'Участник не найден');const v=voice.get(target);if(v&&get('SELECT 1 FROM channels WHERE id=? AND server_id=?',v.cid,s.id)){leaveVoice(target);emit([target],'voice-kicked');}tx(()=>{run('INSERT OR IGNORE INTO bans VALUES(?,?)',s.id,target);run('DELETE FROM moderators WHERE server_id=? AND user_id=?',s.id,target);run('DELETE FROM members WHERE server_id=? AND user_id=?',s.id,target);});emit([target,...serverUsers(s.id)],'state');return json(res,{ok:true});}
+ if(method==='DELETE'){run('DELETE FROM bans WHERE server_id=? AND user_id=?',s.id,target);return json(res,{ok:true});}
+ }
  if(method==='GET'&&p==='/api/friends')return json(res,all('SELECT u.id,u.username,u.display_name,u.color,f.accepted,f.sender FROM friends f JOIN users u ON u.id=CASE WHEN f.sender=? THEN f.recipient ELSE f.sender END WHERE f.sender=? OR f.recipient=?',uid,uid,uid));
  if(method==='POST'&&p==='/api/friends'){
  const b=await body(req),other=get('SELECT id FROM users WHERE username=?',text(b.username,3,24,'Логин'));if(!other||other.id===uid)fail(404,'Пользователь не найден');
