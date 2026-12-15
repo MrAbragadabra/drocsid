@@ -22,9 +22,12 @@ db.exec(
  'CREATE TABLE IF NOT EXISTS reactions(message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,emoji TEXT NOT NULL, PRIMARY KEY(message_id,user_id,emoji));'+
  'CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id,id); CREATE INDEX IF NOT EXISTS members_user ON members(user_id); CREATE INDEX IF NOT EXISTS dm_user ON dm_members(user_id); CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);'
 );
-const get=(sql,...args)=>db.prepare(sql).get(...args);
-const all=(sql,...args)=>db.prepare(sql).all(...args);
-const run=(sql,...args)=>db.prepare(sql).run(...args);
+db.exec("CREATE TABLE IF NOT EXISTS pins(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS bookmarks(user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(user_id,message_id));");
+const cache=new Map();
+function stmt(sql){if(!cache.has(sql)){if(cache.size>=128)cache.delete(cache.keys().next().value);cache.set(sql,db.prepare(sql));}return cache.get(sql);}
+const get=(sql,...args)=>stmt(sql).get(...args);
+const all=(sql,...args)=>stmt(sql).all(...args);
+const run=(sql,...args)=>stmt(sql).run(...args);
 const tx=fn=>{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}};
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status});};
 const palette=['#7769e9','#2da6a0','#db8262','#b86bc2','#638bdc','#719f65','#d1a150'];
@@ -78,7 +81,13 @@ function rowsFor(c,uid,before,query){
  if(before){where+=' AND m.id<?';params.push(before);}
  if(query){where+=' AND instr(fold(m.body),fold(?))>0';params.push(query);}
  const rows=all('SELECT m.*,u.username,u.display_name,u.color FROM messages m JOIN users u ON u.id=m.author_id WHERE '+where+' ORDER BY m.id DESC LIMIT 50',...params).reverse();
- return rows.map(m=>({...m,reactions:all('SELECT emoji,count(*) AS count,max(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS mine FROM reactions WHERE message_id=? GROUP BY emoji ORDER BY emoji',uid,m.id)}));
+ if(!rows.length)return [];
+ const marks=rows.map(()=>'?').join(','), ids=rows.map(m=>m.id);
+ const reactions=all('SELECT message_id,emoji,count(*) AS count,max(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS mine FROM reactions WHERE message_id IN ('+marks+') GROUP BY message_id,emoji ORDER BY emoji',uid,...ids);
+ const pins=new Set(all('SELECT message_id FROM pins WHERE message_id IN ('+marks+')',...ids).map(x=>x.message_id));
+ const saved=new Set(all('SELECT message_id FROM bookmarks WHERE user_id=? AND message_id IN ('+marks+')',uid,...ids).map(x=>x.message_id));
+ const grouped=new Map();for(const r of reactions){if(!grouped.has(r.message_id))grouped.set(r.message_id,[]);grouped.get(r.message_id).push(r);}
+ return rows.map(m=>({...m,pinned:pins.has(m.id),saved:saved.has(m.id),reactions:grouped.get(m.id)||[]}));
 }
 const assets=new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']],['/icon.svg',['icon.svg','image/svg+xml']]]);
 const app=http.createServer(async(req,res)=>{
@@ -89,7 +98,7 @@ const app=http.createServer(async(req,res)=>{
  res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
  try{
  const url=new URL(req.url,'http://localhost'), p=url.pathname, method=req.method;
- if(method==='GET'&&assets.has(p)){const [name,mime]=assets.get(p);const file=readFileSync(join(root,'public',name));res.writeHead(200,{'Content-Type':mime,'Cache-Control':'no-cache'});return res.end(file);}
+ if(method==='GET'&&assets.has(p)){const [name,mime]=assets.get(p);const file=readFileSync(join(root,'public',name)),etag='"'+digest(file)+'"';res.setHeader('ETag',etag);res.setHeader('Cache-Control','no-cache');if(req.headers['if-none-match']===etag){res.writeHead(304);return res.end();}res.writeHead(200,{'Content-Type':mime});return res.end(file);}
  if(method==='GET'&&p==='/health')return json(res,{ok:true});
  if(!p.startsWith('/api/'))fail(404,'Не найдено');
  if(!['GET','POST','PATCH','DELETE'].includes(method))fail(405,'Метод не поддерживается');
@@ -148,6 +157,27 @@ const app=http.createServer(async(req,res)=>{
   run('INSERT OR IGNORE INTO members VALUES(?,?)',s.id,uid);emit(serverUsers(s.id),'state');return json(res,{id:s.id});
  }
  let m;
+ if((m=p.match(/^\/api\/servers\/(\d+)$/))&&method==='PATCH'){
+ const s=serverAccess(uid,id(m[1]),true),b=await body(req);
+ run('UPDATE servers SET name=? WHERE id=?',text(b.name,2,40,'Название'),s.id);emit(serverUsers(s.id),'state');return json(res,{ok:true});
+ }
+ if((m=p.match(/^\/api\/channels\/(\d+)$/))&&method==='PATCH'){
+ const c=channelAccess(uid,id(m[1]));if(!c.server_id)fail(403,'Нет прав');serverAccess(uid,c.server_id,true);
+ const b=await body(req);let name=text(b.name,1,40,'Название');if(c.kind==='text')name=name.toLowerCase().replace(/\s+/g,'-');
+ if(get('SELECT 1 FROM channels WHERE server_id=? AND name=? AND id<>?',c.server_id,name,c.id))fail(409,'Канал уже существует');
+ run('UPDATE channels SET name=? WHERE id=?',name,c.id);emit(serverUsers(c.server_id),'state');return json(res,{ok:true});
+ }
+ if((m=p.match(/^\/api\/messages\/(\d+)\/(pin|save)$/))&&method==='POST'){
+ const {m:msg,c}=messageAccess(uid,id(m[1]));
+ if(m[2]==='pin'){if(c.server_id)serverAccess(uid,c.server_id,true);if(get('SELECT 1 FROM pins WHERE message_id=?',msg.id))run('DELETE FROM pins WHERE message_id=?',msg.id);else run('INSERT INTO pins VALUES(?)',msg.id);emit(channelUsers(c),'message',{channel_id:c.id,id:msg.id});}
+ else{if(get('SELECT 1 FROM bookmarks WHERE user_id=? AND message_id=?',uid,msg.id))run('DELETE FROM bookmarks WHERE user_id=? AND message_id=?',uid,msg.id);else run('INSERT INTO bookmarks VALUES(?,?)',uid,msg.id);}
+ return json(res,{ok:true});
+ }
+ if((m=p.match(/^\/api\/channels\/(\d+)\/(pins|saved)$/))&&method==='GET'){
+ const c=channelAccess(uid,id(m[1]));
+ const sql=m[2]==='pins'?'SELECT m.id,m.body,u.display_name FROM messages m JOIN pins p ON p.message_id=m.id JOIN users u ON u.id=m.author_id WHERE m.channel_id=? ORDER BY m.id DESC LIMIT 100':'SELECT m.id,m.body,u.display_name FROM messages m JOIN bookmarks p ON p.message_id=m.id JOIN users u ON u.id=m.author_id WHERE m.channel_id=? AND p.user_id=? ORDER BY m.id DESC LIMIT 100';
+ return json(res,m[2]==='pins'?all(sql,c.id):all(sql,c.id,uid));
+ }
  if((m=p.match(/^\/api\/servers\/(\d+)\/channels$/))&&method==='POST'){
   const s=serverAccess(uid,id(m[1]),true),b=await body(req),kind=b.kind;
   if(!['text','voice'].includes(kind))fail(400,'Неверный тип канала');
