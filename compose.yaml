@@ -1,0 +1,17 @@
+services:
+  drocsid:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      SECURE_COOKIE: ${SECURE_COOKIE:-0}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      REGISTRATION: ${REGISTRATION:-open}
+      ICE_SERVERS: ${ICE_SERVERS:-}
+    volumes:
+      - drocsid-data:/app/data
+volumes:
+  drocsid-data:
