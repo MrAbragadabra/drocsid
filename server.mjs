@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,6 +23,7 @@ db.exec(
  'CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel_id,id); CREATE INDEX IF NOT EXISTS members_user ON members(user_id); CREATE INDEX IF NOT EXISTS dm_user ON dm_members(user_id); CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);'
 );
 db.exec("CREATE TABLE IF NOT EXISTS pins(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS bookmarks(user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,PRIMARY KEY(user_id,message_id));");
+db.exec("CREATE TABLE IF NOT EXISTS friends(sender INTEGER REFERENCES users(id) ON DELETE CASCADE, recipient INTEGER REFERENCES users(id) ON DELETE CASCADE, accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sender,recipient)); CREATE TABLE IF NOT EXISTS moderators(server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,PRIMARY KEY(server_id,user_id)); CREATE TABLE IF NOT EXISTS replies(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,target_id INTEGER REFERENCES messages(id) ON DELETE SET NULL); CREATE TABLE IF NOT EXISTS attachments(message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,name TEXT NOT NULL, data BLOB NOT NULL);");
 const cache=new Map();
 function stmt(sql){if(!cache.has(sql)){if(cache.size>=128)cache.delete(cache.keys().next().value);cache.set(sql,db.prepare(sql));}return cache.get(sql);}
 const get=(sql,...args)=>stmt(sql).get(...args);
@@ -54,7 +55,7 @@ function text(value,min,max,label){if(typeof value!=='string')fail(400,label+': 
 function password(value){if(typeof value!=='string'||value.length<8||value.length>128)fail(400,'Пароль: от 8 до 128 символов');return value;}
 function id(value){const n=Number(value);if(!Number.isSafeInteger(n)||n<1)fail(400,'Неверный ID');return n;}
 function json(res,value,status=200){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));}
-async function body(req){let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;if(size>65536)fail(413,'Запрос слишком большой');chunks.push(chunk);}try{const v=JSON.parse(Buffer.concat(chunks).toString()||'{}');if(!v||typeof v!=='object'||Array.isArray(v))throw Error();return v;}catch{fail(400,'Некорректный JSON');}}
+async function body(req){let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;if(size>2900000)fail(413,'Запрос слишком большой');chunks.push(chunk);}try{const v=JSON.parse(Buffer.concat(chunks).toString()||'{}');if(!v||typeof v!=='object'||Array.isArray(v))throw Error();return v;}catch{fail(400,'Некорректный JSON');}}
 function emit(ids,type,data={}){const line='event: '+type+'\ndata: '+JSON.stringify(data)+'\n\n';for(const uid of new Set(ids)){for(const s of streams.get(uid)||[]){if(!s.res.destroyed&&!s.res.writableEnded){if(s.res.writableLength>262144)s.res.destroy();else s.res.write(line);}}}}
 function serverUsers(sid){return all('SELECT user_id FROM members WHERE server_id=?',sid).map(x=>x.user_id);}
 function channelUsers(c){return c.server_id?serverUsers(c.server_id):all('SELECT user_id FROM dm_members WHERE channel_id=?',c.id).map(x=>x.user_id);}
@@ -70,7 +71,7 @@ function state(u){
  const servers=all('SELECT s.id,s.name,s.color,s.owner_id,s.invite FROM servers s JOIN members m ON m.server_id=s.id WHERE m.user_id=? ORDER BY s.id',u.id).map(s=>{
  const channels=all('SELECT id,name,kind FROM channels WHERE server_id=? ORDER BY id',s.id).map(c=>({...c,voice:c.kind==='voice'?voiceUsers(c.id):[]}));
  const members=all('SELECT u.id,u.username,u.display_name,u.color,u.bio FROM users u JOIN members m ON m.user_id=u.id WHERE m.server_id=? ORDER BY u.display_name',s.id).map(x=>({...x,online:online(x.id)}));
- return {...s,invite:s.owner_id===u.id?s.invite:null,channels,members};
+ return {...s,moderators:all('SELECT user_id FROM moderators WHERE server_id=?',s.id).map(x=>x.user_id),invite:s.owner_id===u.id?s.invite:null,channels,members};
  });
  const dms=all('SELECT c.id,u.id AS peer_id,u.username,u.display_name,u.color,u.bio FROM channels c JOIN dm_members mine ON mine.channel_id=c.id AND mine.user_id=? JOIN dm_members other ON other.channel_id=c.id AND other.user_id<>? JOIN users u ON u.id=other.user_id ORDER BY c.id DESC',u.id,u.id).map(x=>({...x,online:online(x.peer_id)}));
  return {me:publicProfile(u),servers,dms,voice:voice.get(u.id)?.cid||null,iceServers:iceServers()};
@@ -87,7 +88,8 @@ function rowsFor(c,uid,before,query){
  const pins=new Set(all('SELECT message_id FROM pins WHERE message_id IN ('+marks+')',...ids).map(x=>x.message_id));
  const saved=new Set(all('SELECT message_id FROM bookmarks WHERE user_id=? AND message_id IN ('+marks+')',uid,...ids).map(x=>x.message_id));
  const grouped=new Map();for(const r of reactions){if(!grouped.has(r.message_id))grouped.set(r.message_id,[]);grouped.get(r.message_id).push(r);}
- return rows.map(m=>({...m,pinned:pins.has(m.id),saved:saved.has(m.id),reactions:grouped.get(m.id)||[]}));
+ const extras=new Map(all('SELECT m.id,r.target_id,t.body AS reply_body,u.display_name AS reply_name,a.name AS attachment FROM messages m LEFT JOIN replies r ON r.message_id=m.id LEFT JOIN messages t ON t.id=r.target_id LEFT JOIN users u ON u.id=t.author_id LEFT JOIN attachments a ON a.message_id=m.id WHERE m.id IN ('+marks+')',...ids).map(x=>[x.id,x]));
+ return rows.map(m=>({...m,...extras.get(m.id),pinned:pins.has(m.id),saved:saved.has(m.id),reactions:grouped.get(m.id)||[]}));
 }
 const assets=new Map([['/',['index.html','text/html; charset=utf-8']],['/app.js',['app.js','text/javascript; charset=utf-8']],['/style.css',['style.css','text/css; charset=utf-8']],['/icon.svg',['icon.svg','image/svg+xml']]]);
 const app=http.createServer(async(req,res)=>{
@@ -157,6 +159,28 @@ const app=http.createServer(async(req,res)=>{
   run('INSERT OR IGNORE INTO members VALUES(?,?)',s.id,uid);emit(serverUsers(s.id),'state');return json(res,{id:s.id});
  }
  let m;
+ if(method==='GET'&&p==='/api/friends')return json(res,all('SELECT u.id,u.username,u.display_name,u.color,f.accepted,f.sender FROM friends f JOIN users u ON u.id=CASE WHEN f.sender=? THEN f.recipient ELSE f.sender END WHERE f.sender=? OR f.recipient=?',uid,uid,uid));
+ if(method==='POST'&&p==='/api/friends'){
+ const b=await body(req),other=get('SELECT id FROM users WHERE username=?',text(b.username,3,24,'Логин'));if(!other||other.id===uid)fail(404,'Пользователь не найден');
+ if(get('SELECT 1 FROM friends WHERE sender=? AND recipient=?',other.id,uid))run('UPDATE friends SET accepted=1 WHERE sender=? AND recipient=?',other.id,uid);
+ else run('INSERT OR IGNORE INTO friends(sender,recipient) VALUES(?,?)',uid,other.id);
+ emit([uid,other.id],'state');return json(res,{ok:true});
+ }
+ if((m=p.match(/^\/api\/friends\/(\d+)$/))&&method==='DELETE'){const other=id(m[1]);run('DELETE FROM friends WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?)',uid,other,other,uid);emit([uid,other],'state');return json(res,{ok:true});}
+ if((m=p.match(/^\/api\/servers\/(\d+)\/members\/(\d+)$/))&&['PATCH','DELETE'].includes(method)){
+ const s=serverAccess(uid,id(m[1]),true),target=id(m[2]);if(target===uid||!get('SELECT 1 FROM members WHERE server_id=? AND user_id=?',s.id,target))fail(400,'Недопустимый участник');
+ if(method==='PATCH'){const b=await body(req);if(typeof b.moderator!=='boolean')fail(400,'Неверная роль');if(b.moderator)run('INSERT OR IGNORE INTO moderators VALUES(?,?)',s.id,target);else run('DELETE FROM moderators WHERE server_id=? AND user_id=?',s.id,target);}
+ else{const v=voice.get(target);if(v&&get('SELECT 1 FROM channels WHERE id=? AND server_id=?',v.cid,s.id)){leaveVoice(target);emit([target],'voice-kicked');}tx(()=>{run('DELETE FROM moderators WHERE server_id=? AND user_id=?',s.id,target);run('DELETE FROM members WHERE server_id=? AND user_id=?',s.id,target);});}
+ emit([target,...serverUsers(s.id)],'state');return json(res,{ok:true});
+ }
+ if((m=p.match(/^\/api\/messages\/(\d+)\/attachment$/))&&method==='GET'){
+ const {m:msg}=messageAccess(uid,id(m[1])),a=get('SELECT * FROM attachments WHERE message_id=?',msg.id);if(!a)fail(404,'Файл не найден');
+ res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(a.name).replace(/['()*]/g,x=>'%'+x.charCodeAt(0).toString(16)),'Cache-Control':'private, no-store'});return res.end(Buffer.from(a.data));
+ }
+ if(method==='POST'&&p==='/api/password'){
+ rate('password:'+uid,5,60000);const b=await body(req);if(!verifyPassword(password(b.old),u.password))fail(403,'Неверный пароль');
+ run('UPDATE users SET password=? WHERE id=?',hashPassword(password(b.next)),uid);run('DELETE FROM sessions WHERE user_id=? AND token<>?',uid,cookie(req));for(const s of streams.get(uid)||[])if(s.key!==cookie(req))s.res.end();return json(res,{ok:true});
+ }
  if((m=p.match(/^\/api\/servers\/(\d+)$/))&&method==='PATCH'){
  const s=serverAccess(uid,id(m[1]),true),b=await body(req);
  run('UPDATE servers SET name=? WHERE id=?',text(b.name,2,40,'Название'),s.id);emit(serverUsers(s.id),'state');return json(res,{ok:true});
@@ -193,7 +217,7 @@ const app=http.createServer(async(req,res)=>{
  if((m=p.match(/^\/api\/servers\/(\d+)\/leave$/))&&method==='POST'){
   const s=serverAccess(uid,id(m[1]));if(s.owner_id===uid)fail(400,'Владелец не может покинуть сервер');
   const v=voice.get(uid);if(v&&get('SELECT 1 FROM channels WHERE id=? AND server_id=?',v.cid,s.id))leaveVoice(uid);
-  run('DELETE FROM members WHERE server_id=? AND user_id=?',s.id,uid);emit([uid,...serverUsers(s.id)],'state');return json(res,{ok:true});
+  tx(()=>{run('DELETE FROM moderators WHERE server_id=? AND user_id=?',s.id,uid);run('DELETE FROM members WHERE server_id=? AND user_id=?',s.id,uid);});emit([uid,...serverUsers(s.id)],'state');return json(res,{ok:true});
  }
  if((m=p.match(/^\/api\/channels\/(\d+)$/))&&method==='DELETE'){
   const c=channelAccess(uid,id(m[1]));if(!c.server_id)fail(403,'Личные сообщения нельзя удалить целиком');serverAccess(uid,c.server_id,true);
@@ -217,13 +241,17 @@ const app=http.createServer(async(req,res)=>{
   if(method==='POST'){
    rate('message:'+uid,35,10000);
    const b=await body(req),message=text(b.body,1,4000,'Сообщение');
-   const mid=Number(run('INSERT INTO messages(channel_id,author_id,body,created_at) VALUES(?,?,?,?)',c.id,uid,message,now()).lastInsertRowid);
+   const target=b.reply_to==null?null:id(b.reply_to);
+ if(target&&!get('SELECT 1 FROM messages WHERE id=? AND channel_id=?',target,c.id))fail(400,'Ответ вне канала');
+ let file=null;
+ if(b.attachment){const name=text(b.attachment.name,1,180,'Имя файла'),raw=b.attachment.data;if(typeof raw!=='string'||raw.length>2796204||!/^[A-Za-z0-9+/]*={0,2}$/.test(raw))fail(400,'Некорректный файл');const bytes=Buffer.from(raw,'base64');if(!bytes.length||bytes.length>2097152)fail(400,'Лимит файла 2 МБ');file={name,bytes};}
+ const mid=tx(()=>{const mid=Number(run('INSERT INTO messages(channel_id,author_id,body,created_at) VALUES(?,?,?,?)',c.id,uid,message,now()).lastInsertRowid);if(target)run('INSERT INTO replies VALUES(?,?)',mid,target);if(file)run('INSERT INTO attachments VALUES(?,?,?)',mid,file.name,file.bytes);return mid;});
    emit(channelUsers(c),'message',{channel_id:c.id,id:mid});return json(res,{id:mid},201);
   }
  }
  if((m=p.match(/^\/api\/messages\/(\d+)$/))&&['PATCH','DELETE'].includes(method)){
   const {m:msg,c}=messageAccess(uid,id(m[1]));
-  const owner=c.server_id&&get('SELECT owner_id FROM servers WHERE id=?',c.server_id).owner_id===uid;
+  const owner=c.server_id&&(get('SELECT owner_id FROM servers WHERE id=?',c.server_id).owner_id===uid||get('SELECT 1 FROM moderators WHERE server_id=? AND user_id=?',c.server_id,uid));
   if(msg.author_id!==uid&&!(method==='DELETE'&&owner))fail(403,'Нет прав на сообщение');
   if(method==='PATCH'){const b=await body(req);run('UPDATE messages SET body=?,edited_at=? WHERE id=?',text(b.body,1,4000,'Сообщение'),now(),msg.id);}
   else run('DELETE FROM messages WHERE id=?',msg.id);
